@@ -1,17 +1,22 @@
 """Read only public X profile HTML. No API keys, guest tokens or private endpoints."""
 from __future__ import annotations
 
+import logging
 import re
 import json
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
+from ai_interpreter import child_environment
+
 UTC = timezone.utc
 HTTP = requests.Session()
+LOG = logging.getLogger("reset-bot")
 
 
 def reply_parent(article, post_id, own):
@@ -44,6 +49,43 @@ def reply_parent(article, post_id, own):
         if parent:
             return parent
     return None
+
+
+def article_id(article):
+    links = dated_first(a for a in article.select("a[href]") if a.find_parent("article") is article)
+    match = next((m for m in (permalink(a["href"]) for a in links) if m), None)
+    return match and match[2]
+
+
+def dated_first(links):
+    """A post's own permalink shows its time; a quote card's overlay link has no text and may come first."""
+    return sorted(links, key=lambda a: not a.get_text(strip=True))
+
+
+def conversation_parent(article, focal=""):
+    """Logged-out post pages carry no reply metadata. Instead the conversation list
+    holds the focal post, then one item per reply chain: its first post answers the focal post and
+    each later post answers the one before. Items before the focal post are ancestors, not replies.
+    Server HTML names the focal post in 'urt:conversation:<focal id>'; the browser-drawn list does not,
+    so the caller passes the ID of the post page it opened."""
+    item = article.find_parent("li")
+    if item is None:
+        return None
+    box = item.find_parent(id=re.compile(r"^urt:conversation:\d+:"))
+    if box is not None:
+        focal = box["id"].split(":")[2]
+    elif focal:
+        box = item.find_parent("ul")
+    if box is None:
+        return None
+    chain = [a for a in item.select("article") if a.find_parent("article") is None]
+    index = next(i for i, a in enumerate(chain) if a is article)
+    if index:
+        return article_id(chain[index - 1])
+    items = [li for li in box.select("li") if li.find_parent("li") is None]
+    focal_index = next((i for i, li in enumerate(items) if any(article_id(a) == focal for a in li.select("article"))), None)
+    position = next(i for i, li in enumerate(items) if li is item)
+    return focal if focal_index is not None and position > focal_index else None
 
 
 # Where the fault most likely lies, shown to the user with every failure.
@@ -121,7 +163,7 @@ def post_time(article, post_id: str, own=lambda node: True) -> datetime:
     return datetime.fromtimestamp(millis / 1000, UTC)
 
 
-def parse_profile(html: str, username: str) -> list[dict]:
+def parse_profile(html: str, username: str, focal: str = "") -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     posts = {}
     for article in soup.select('article, [data-testid="tweet"]'):
@@ -133,12 +175,13 @@ def parse_profile(html: str, username: str) -> list[dict]:
         own = lambda node: (parent := node.find_parent("article")) is None or parent is article
         # The first profile link is the author (avatar); a quote card may also link the quoted post
         # outside the nested article, so take the author's own first permalink as this post's ID.
-        hrefs = [urlparse(link.get("href", "")) for link in article.select("a[href]") if own(link)]
+        links = [link for link in article.select("a[href]") if own(link)]
+        hrefs = [urlparse(link["href"]) for link in links]
         author = next((h.path[1:] for h in hrefs if not h.netloc and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", h.path)), "")
         if author.lower() != username.lower():
             continue
         quoted = {m[2] for quote in nested for m in (permalink(a.get("href", "")) for a in quote.select("a[href]")) if m}
-        match = next((m for m in map(permalink, (h.geturl() for h in hrefs)) if m and m[1].lower() == username.lower() and m[2] not in quoted), None)
+        match = next((m for m in (permalink(a["href"]) for a in dated_first(links)) if m and m[1].lower() == username.lower() and m[2] not in quoted), None)
         if match is None:
             continue
         if article.select_one('[data-testid="socialContext"]'):
@@ -160,12 +203,101 @@ def parse_profile(html: str, username: str) -> list[dict]:
         except (ValueError, OverflowError, OSError):
             raise WebFetchError("게시 시각을 읽지 못함", cause="X 페이지 구조가 바뀌었을 수 있습니다.", side="bot") from None
         posts[match[2]] = {"id": match[2], "text": text, "created_at": created.isoformat()}
-        parent = reply_parent(article, match[2], own)
-        if parent:
+        parent = reply_parent(article, match[2], own) or conversation_parent(article, focal)
+        if parent and parent != match[2]:
             posts[match[2]]["in_reply_to_id"] = parent
     if not posts:
         raise WebFetchError("공개 게시글을 찾지 못함", cause="X가 로그인을 요구하거나(접근 제한) 페이지 구조가 바뀌었을 수 있습니다.", side="access")
     return sorted(posts.values(), key=lambda post: int(post["id"]))
+
+
+def check_address(url: str, path: str) -> None:
+    final = urlparse(url)
+    if final.hostname not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} or final.path.rstrip("/").lower() != path.lower():
+        raise WebFetchError("로그인/다른 페이지로 이동", cause="X가 비로그인 열람을 막았거나 계정 주소가 바뀌었습니다.", side="access")
+
+
+# X's page scripts (several MB per read) kept between reads, because its file server is often slow at night.
+# Their names carry a content hash, so a saved file never goes stale; unused ones are dropped after 14 days.
+ASSETS = Path(__file__).resolve().parent / "data" / "x-assets"
+ASSET = re.compile(r"^https://abs\.twimg\.com/[\w/.-]+[-/][0-9a-f]{10,}\.(js|css)$")
+# The translate offer is a separate bubble that Edge draws on the visible screen, over the user's work.
+EDGE_ARGS = ["--window-position=-32000,-32000", "--disable-features=Translate,msEdgeTranslate,TranslateUI"]
+
+
+def serve_asset(route):
+    """The browser session is private (no disk cache), so the bot keeps X's hashed scripts itself."""
+    url = route.request.url
+    saved = ASSETS / url.rsplit("/", 1)[1]
+    if saved.is_file():
+        saved.touch()
+        kind = "text/css" if url.endswith(".css") else "application/javascript"
+        return route.fulfill(path=saved, headers={"content-type": kind, "access-control-allow-origin": "*"})
+    response = route.fetch()
+    if response.ok:
+        ASSETS.mkdir(parents=True, exist_ok=True)
+        part = saved.with_suffix(".part")
+        part.write_bytes(response.body())
+        part.replace(saved)
+    route.fulfill(response=response)
+
+
+def prune_assets(now=None):
+    now = time.time() if now is None else now
+    for old in ASSETS.glob("*"):
+        if now - old.stat().st_mtime > 14 * 86400:
+            old.unlink(missing_ok=True)
+
+
+def render(path: str) -> str:
+    """Read the logged-out page in the installed Edge, as an ordinary window parked off-screen.
+    X refuses headless mode. Do not disguise the browser: if X refuses this too, report the failure."""
+    try:
+        from playwright.sync_api import Error, TimeoutError as RenderTimeout, sync_playwright
+    except ImportError:
+        raise WebFetchError("글이 없는 빈 페이지", cause="X가 단순 요청에 글을 주지 않습니다. 브라우저로 읽으려면 Windows에서 requirements.txt를 다시 설치하세요.", side="access") from None
+    try:
+        with sync_playwright() as playwright:
+            # No saved profile: its startup window takes the keyboard focus when the bot runs from the scheduler.
+            browser = playwright.chromium.launch(channel="msedge", headless=False, args=EDGE_ARGS, env=child_environment())
+            try:
+                # new_page() would take the keyboard focus from the user's game or work; a background window does not.
+                context = browser.new_context(locale="en-US")
+                devtools = browser.new_browser_cdp_session()
+                owner = devtools.send("Target.getBrowserContexts")["browserContextIds"][-1]
+                with context.expect_page() as opened:
+                    devtools.send("Target.createTarget", {"url": "about:blank", "browserContextId": owner, "newWindow": True, "background": True})
+                page = opened.value
+                if ASSETS.is_dir():
+                    prune_assets()
+                page.route(ASSET, serve_asset)
+                try:
+                    def drawn(selector, timeout):
+                        try:
+                            page.wait_for_selector(selector, timeout=timeout)
+                            return True
+                        except RenderTimeout:
+                            return False
+                    page.goto(f"https://x.com{path}", wait_until="domcontentloaded")
+                    found = drawn("article", 15000)
+                    if not found:
+                        # X sometimes stalls on its logo screen; waiting longer does not help, one reload does.
+                        LOG.info("%s: 글이 나오지 않아 새로고침", path)
+                        page.reload(wait_until="domcontentloaded")
+                        found = drawn("article", 15000)
+                    check_address(page.url, path)
+                    if not found and not page.inner_text("body").strip():
+                        raise WebFetchError("페이지 로딩이 끝나지 않음", cause="X 페이지가 글을 띄우기 전에 멈췄고 새로고침해도 같았습니다. 보통 다음 확인에서 풀립니다.", side="x")
+                    if found and "/status/" in path:
+                        drawn("li + li article", 5000)  # replies are drawn after the post; none is fine
+                    return page.content()
+                finally:
+                    page.unroute_all(behavior="ignoreErrors")  # closing must not fail scripts still downloading
+            finally:
+                browser.close()
+    except Error as exc:
+        LOG.warning("브라우저 읽기 오류: %s", str(exc).splitlines()[0])
+        raise WebFetchError("브라우저로도 페이지를 열지 못함", cause="X가 브라우저 접속을 거부했거나, Edge 실행 또는 인터넷 연결에 문제가 있습니다.", side="access") from None
 
 
 class WebClient:
@@ -190,10 +322,9 @@ class WebClient:
             except ValueError:
                 wait = 300
             raise http_error(response.status_code, wait)
-        final = urlparse(response.url)
-        if final.hostname not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} or final.path.rstrip("/").lower() != path.lower():
-            raise WebFetchError("로그인/다른 페이지로 이동", cause="X가 비로그인 열람을 막았거나 계정 주소가 바뀌었습니다.", side="access")
-        return response.text
+        check_address(response.url, path)
+        # X sometimes answers plain clients with a script-only shell that holds no posts.
+        return response.text if "<article" in response.text else render(path)
 
     def fetch(self, cutoff: datetime) -> list[dict]:
         posts = parse_profile(self.get("/" + self.username), self.username)
@@ -207,7 +338,7 @@ class WebClient:
         cached = self.thread_cache.get(post_id)
         if cached and time.monotonic() - cached[0] < 45:
             return cached[1]
-        posts = parse_profile(self.get(f"/{self.username}/status/{post_id}"), self.username)
+        posts = parse_profile(self.get(f"/{self.username}/status/{post_id}"), self.username, post_id)
         full = next((p for p in posts if p["id"] == post_id), None)
         if full is None:
             raise WebFetchError("글 상세 페이지에서 원문을 찾지 못함", cause="글이 삭제됐거나 X 페이지 구조가 바뀌었을 수 있습니다.", side="bot")

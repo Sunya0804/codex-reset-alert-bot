@@ -97,8 +97,18 @@ class ReliabilityTests(unittest.TestCase):
         data['scheduled_at'] = '2026-10-19T17:00:00Z'
         self.assertEqual(validate(data, target, []).when, datetime(2026, 10, 19, 17, tzinfo=UTC))
 
+    def test_undated_clock_is_next_occurrence_after_post(self):
+        posted = datetime(2026, 10, 25, 3, 40, 4, tzinfo=UTC)  # 20:40 PDT on Oct 24
+        self.assertEqual(explicit_time('By midnight PST', posted), datetime(2026, 10, 25, 8, tzinfo=UTC))
+        self.assertEqual(explicit_time('back by noon PT', posted), datetime(2026, 10, 25, 19, tzinfo=UTC))
+        self.assertEqual(explicit_time('at 9pm PST', posted), datetime(2026, 10, 25, 5, tzinfo=UTC))
+        target = dict(post('Rest and reset'), replies=[dict(post('By midnight PST'), id='2', in_reply_to_id='123', created_at=posted.isoformat())])
+        data = result(target, time_kind='explicit', time_expression='By midnight PST', time_source_post_id='2', relative_minutes=None,
+                      scheduled_at='2026-10-25T00:00:00-08:00', evidence=[{'post_id': '123', 'quote': 'Rest and reset'}, {'post_id': '2', 'quote': 'By midnight PST'}])
+        self.assertEqual(validate(data, target, []).when, datetime(2026, 10, 25, 8, tzinfo=UTC))
+
     def test_dst_and_conflicting_dates_are_unconfirmed(self):
-        for phrase in ('2026-11-01 at 1:30am PT', '2026-03-08 at 2:30am PT', 'tomorrow 2026-10-20 at 10am PT', '10am PT', 'tomorrow at 10am PT or 11am PT'):
+        for phrase in ('2026-11-01 at 1:30am PT', '2026-03-08 at 2:30am PT', 'tomorrow 2026-10-20 at 10am PT', 'midnight tomorrow PT', 'tomorrow at 10am PT or 11am PT'):
             self.assertIsNone(explicit_time(phrase, BASE), phrase)
 
     def test_cache_includes_context_and_instruction_contents(self):
@@ -308,6 +318,23 @@ class ReliabilityTests(unittest.TestCase):
         resumed.update(notifier, now=4601)
         self.assertEqual(notifier.send.call_count, 3)
 
+    def test_web_health_waits_an_hour_and_skips_short_outages(self):
+        notifier = Mock()
+        health = HealthNotice('web', self.store, repeat_seconds=3600, delay_seconds=3600)
+        health.update(notifier, WebFetchError('stalled'), now=1000)
+        HealthNotice('web', self.store, delay_seconds=3600).update(notifier, now=1600)
+        notifier.send.assert_not_called()  # 10-minute blip: no error and no recovery message
+        resumed = HealthNotice('web', self.store, repeat_seconds=3600, delay_seconds=3600)
+        resumed.update(notifier, WebFetchError('stalled'), now=2000)
+        resumed = HealthNotice('web', self.store, repeat_seconds=3600, delay_seconds=3600)  # restart keeps the start time
+        resumed.update(notifier, WebFetchError('stalled'), now=5000)
+        notifier.send.assert_not_called()
+        resumed.update(notifier, WebFetchError('stalled'), now=5600)
+        self.assertIn('60분째 계속', notifier.send.call_args.args[0])
+        resumed.update(notifier, now=5700)
+        self.assertIn('복구', notifier.send.call_args.args[0])
+        self.assertEqual(notifier.send.call_count, 2)
+
     def test_failed_health_delivery_does_not_change_event_key(self):
         health, notifier = HealthNotice('test', self.store), Mock()
         notifier.send.side_effect = ApiError('Telegram')
@@ -477,6 +504,15 @@ class ReliabilityTests(unittest.TestCase):
         client = Mock(last_posts=[], last_visible_count=0)
         code = run_monitor([('test', 'codex')], {'test': client}, self.store, None, 'UTC', 'UTC', 300, 24, None, 10, once=True)
         self.assertEqual(code, 1)
+
+    def test_restart_notice_goes_to_telegram_only(self):
+        telegram, discord = Telegram('secret', '1'), Discord('https://discord.com/api/webhooks/1/abc')
+        client = Mock(last_posts=[], last_visible_count=0)
+        with patch.object(telegram, 'send') as tg, patch.object(discord, 'send_part') as dc:
+            run_monitor([('test', 'codex')], {'test': client}, self.store, Notifier([telegram, discord], self.store),
+                        'UTC', 'UTC', 300, 24, None, 10, once=True, notify_startup=True)
+        self.assertIn('재시작 성공', tg.call_args.args[0])
+        dc.assert_not_called()
 
     def test_bare_id_mention_is_not_a_reference_to_another_post_time(self):
         target = post('Reset code 122', '123')

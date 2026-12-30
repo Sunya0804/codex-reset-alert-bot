@@ -311,7 +311,7 @@ class Store:
         previous = self.db.execute("SELECT observed_ts FROM schedules WHERE account=? AND product=? AND post_id=?", (account, product, post_id)).fetchone()
         if previous and previous[0] > observed_ts:
             return
-        when = result.when.timestamp() if result.relevant and result.when is not None else None
+        when = result.when.timestamp() if result.relevant and result.when is not None and not getattr(result, "deadline", False) else None
         revision = hashlib.sha256(f"{account}:{product}:{post_id}:{when}".encode()).hexdigest()[:24]
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO schedules VALUES (?,?,?,?,?,?,?)", (account, product, post_id, when, revision, int(when is not None), observed_ts))
@@ -410,9 +410,13 @@ def with_replies(post: dict) -> str:
 
 def ai_message(username: str, post: dict, result: Analysis, display_zone: str, product: str = "codex", follow_up: bool = False) -> str:
     data = result.data
-    statuses = {"scheduled": "리셋 예고", "changed": "일정 변경", "completed": "완료 주장", "cancelled": "취소", "uncertain": "확인 필요", "unrelated": "관련 없음"}
+    statuses = {"scheduled": "리셋 예고", "changed": "일정 변경", "completed": "완료 주장", "cancelled": "취소", "uncertain": "확인 필요", "benefit": "한도 상향·무료 혜택", "unrelated": "관련 없음"}
     confidence = {"high": "높음", "medium": "보통", "low": "낮음"}
     when = result.when.astimezone(ZoneInfo(display_zone)).strftime("%Y-%m-%d %H:%M %Z") if result.when else "미정 / 확정 시각 없음"
+    if result.when and result.deadline:
+        when += " 이전 (기한 — 더 일찍 될 수 있음)"
+    elif result.when and result.approximate:
+        when += " 경 (대략적인 시각)"
     created = datetime.fromisoformat(post["created_at"].replace("Z", "+00:00")).astimezone(ZoneInfo(display_zone)).strftime("%Y-%m-%d %H:%M %Z")
     original = with_replies(post)
     if len(original) > 1400:
@@ -420,7 +424,7 @@ def ai_message(username: str, post: dict, result: Analysis, display_zone: str, p
     evidence = " / ".join(f'“{e["quote"][:180]}” (글 {e["post_id"]})' for e in data["evidence"][:2]) or "직접 근거 없음"
     # Bound every section so Telegram's UTF-16 4096-unit limit also works with emoji.
     head = "🔁 [작성자 후속 답글 반영] " if follow_up else "🔔 "
-    body = (f"{head}{PRODUCTS[product][0]} 리셋 소식 · {statuses[data['status']]}\n\n"
+    body = (f"{head}{PRODUCTS[product][0]} {'한도' if data['status'] == 'benefit' else '리셋'} 소식 · {statuses[data['status']]}\n\n"
             f"원본 메시지 :\n{original}\n\n"
             f"AI 해석 :\n{data['interpretation'][:700]}\n\n"
             f"예정 시간 : {when}\n"
@@ -614,13 +618,15 @@ def send_reminders(store, notifier, display_zone, minutes, now=None):
 
 
 class HealthNotice:
-    """One failure/recovery notice per outage; retry notice delivery when sending fails."""
-    def __init__(self, label="X 웹 감시", store=None, repeat_seconds=3600):
+    """One failure/recovery notice per outage; retry notice delivery when sending fails.
+    delay_seconds: stay silent until the outage has lasted this long; a shorter one sends nothing at all."""
+    def __init__(self, label="X 웹 감시", store=None, repeat_seconds=3600, delay_seconds=0):
         self.notified = False
         self.label = label
         self.store = store
         self.repeat_seconds = repeat_seconds
-        self.state = {"notified": False, "since": None, "last_notice": None, "outage": None, "sequence": 0}
+        self.delay = delay_seconds
+        self.state = {"notified": False, "since": None, "last_notice": None, "outage": None, "sequence": 0, "attempted": False}
         if store is not None:
             row = store.db.execute("SELECT state FROM health WHERE label=?", (label,)).fetchone()
             if row:
@@ -633,17 +639,26 @@ class HealthNotice:
             return
         if error is not None and self.state["since"] is None:
             self.state.update(since=now, outage=uuid.uuid4().hex)
+        if error is not None and not self.notified and now - self.state["since"] < self.delay:
+            return self.save()
+        if error is None and self.state["since"] is not None and not self.notified and not self.state["attempted"]:
+            # Recovered before any failure notice went out: nothing to take back.
+            self.state.update(since=None, outage=None)
+            return self.save()
         repeat = error is not None and self.notified and self.state["last_notice"] is not None and now - self.state["last_notice"] >= self.repeat_seconds
         if error is not None and self.notified and not repeat:
             return
         if error is None and self.state["since"] is None and not self.notified:
             return
-        text = (f"⚠️ {self.label} 오류\n" + str(error) + "\n해당 글은 처리 완료로 넘기지 않고 재시도합니다.") if error else f"✅ {self.label}가 복구되었습니다."
+        lasted = f" ({int((now - self.state['since']) // 60)}분째 계속)" if self.delay and error is not None else ""
+        text = (f"⚠️ {self.label} 오류{lasted}\n" + str(error) + "\n해당 글은 처리 완료로 넘기지 않고 재시도합니다.") if error else f"✅ {self.label}가 복구되었습니다."
         if repeat:
             text = f"⚠️ {self.label} 장애 지속 ({int((now - self.state['since']) // 60)}분)\n{error}"
         event_id = f"health:{self.label}:{self.state['outage']}:{self.state['sequence']}:{bool(error)}"
         if error is None and self.store is not None:
             self.store.finish_event(f"health:{self.label}:{self.state['outage']}:{self.state['sequence']}:True", "cancelled")
+        if error is not None:
+            self.state["attempted"] = True
         try:
             if self.store is not None:
                 notifier.send(text, event_id=event_id)
@@ -652,13 +667,16 @@ class HealthNotice:
             self.notified = error is not None
             self.state.update(notified=self.notified, last_notice=now, sequence=self.state["sequence"] + 1)
             if error is None:
-                self.state.update(since=None, outage=None)
+                self.state.update(since=None, outage=None, attempted=False)
         except ApiError:
             LOG.error("감시 상태 알림 전송 실패. 다음 확인 때 재시도합니다.")
         finally:
-            if self.store is not None:
-                with self.store.db:
-                    self.store.db.execute("INSERT OR REPLACE INTO health VALUES (?,?)", (self.label, json.dumps(self.state)))
+            self.save()
+
+    def save(self):
+        if self.store is not None:
+            with self.store.db:
+                self.store.db.execute("INSERT OR REPLACE INTO health VALUES (?,?)", (self.label, json.dumps(self.state)))
 
 
 class PollSchedule:
@@ -757,7 +775,8 @@ def run_monitor(accounts, clients, store, notifier, zone, source_zone, poll, loo
                 reminder_minutes=(), retention=90, health_repeat=60):
     cutoffs = {name: store.cutoff(name, datetime.now(UTC) - timedelta(hours=lookback)) for name, _ in accounts}
     schedules = PollSchedule(poll)
-    healths = {name: HealthNotice(f"@{name} X 웹 감시", store, health_repeat * 60) for name, _ in accounts}
+    # X often stalls for a few minutes at night; only an outage lasting an hour is worth a message.
+    healths = {name: HealthNotice(f"@{name} X 웹 감시", store, health_repeat * 60, delay_seconds=3600) for name, _ in accounts}
     ai_healths = {name: HealthNotice(f"@{name} Codex AI 해석", store, health_repeat * 60) for name, _ in accounts}
     startup_health = HealthNotice("Codex 시작 연결 시험", store, health_repeat * 60)
     web_errors, fetched_once = {}, set()
@@ -837,7 +856,8 @@ def run_monitor(accounts, clients, store, notifier, zone, source_zone, poll, loo
                 if not waiting:
                     watched = ", ".join(f"@{name}({PRODUCTS[kind][0]})" for name, kind in accounts)
                     try:
-                        notifier.send(f"✅ AI 리셋 알림 봇 재시작 성공\n공개 페이지 조회 성공: {watched}\n분석: {'Codex · ChatGPT 로그인 연결 시험 성공' if analyzer else '규칙 기반'}\n확인 주기: {poll // 60}분", event_id=startup_id)
+                        # Restart notices are operator-only: Telegram, never the shared Discord channel.
+                        Notifier([c for c in notifier.channels if isinstance(c, Telegram)], store).send(f"✅ AI 리셋 알림 봇 재시작 성공\n공개 페이지 조회 성공: {watched}\n분석: {'Codex · ChatGPT 로그인 연결 시험 성공' if analyzer else '규칙 기반'}\n확인 주기: {poll // 60}분", event_id=startup_id)
                         notify_startup = False
                     except ApiError as exc:
                         errors.append(exc)
@@ -930,7 +950,7 @@ def main():
         clients = {name: WebClient(name) for name, _ in accounts}
         client = clients[username]
         ai_enabled = setting("AI_ENABLED", "true").lower() == "true"
-        analyzer = CodexAnalyzer(os.getenv("CODEX_COMMAND", ""), os.getenv("CODEX_MODEL", ""), int(setting("CODEX_TIMEOUT_SECONDS", "120"))) if ai_enabled or args.preview_ai else None
+        analyzer = CodexAnalyzer(os.getenv("CODEX_COMMAND", ""), os.getenv("CODEX_MODEL", ""), int(setting("CODEX_TIMEOUT_SECONDS", "120")), os.getenv("CLAUDE_MODEL", "")) if ai_enabled or args.preview_ai else None
         max_posts = int(setting("AI_MAX_POSTS_PER_POLL", "10"))
         if not 1 <= max_posts <= 50:
             raise ValueError("AI_MAX_POSTS_PER_POLL은 1~50이어야 합니다.")

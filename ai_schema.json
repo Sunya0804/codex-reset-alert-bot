@@ -2,7 +2,7 @@
   "type": "object",
   "properties": {
     "relevant": {"type": "boolean"},
-    "status": {"type": "string", "enum": ["scheduled", "changed", "completed", "cancelled", "uncertain", "unrelated"]},
+    "status": {"type": "string", "enum": ["scheduled", "changed", "completed", "cancelled", "uncertain", "benefit", "unrelated"]},
     "interpretation": {"type": "string"},
     "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
     "time_kind": {"type": "string", "enum": ["unknown", "relative", "explicit"]},
