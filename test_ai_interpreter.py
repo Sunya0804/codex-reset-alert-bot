@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ai_interpreter import AIError, Analysis, CodexAnalyzer, child_environment, validate
-from bot import ApiError, Store, ai_message, process
+from bot import ApiError, Store, ai_message, process, send_reminders
 
 
 def post(text='Codex limits will reset in three hours.', post_id='123'):
@@ -29,6 +29,50 @@ class AITests(unittest.TestCase):
         notice = ai_message('thsottiaux', post(), analysis, 'Asia/Seoul')
         for value in ['원본 메시지 :', 'AI 해석 :', '예정 시간 : 2026-10-19 13:00 KST', '판단 확신도', '근거', '/status/123']:
             self.assertIn(value, notice)
+
+    def test_deadline_is_an_upper_bound_in_notification(self):
+        target = dict(post('Codex reset By midnight PST'), created_at='2026-10-25T03:40:04+00:00')
+        analysis = validate(result(target, time_kind='explicit', time_expression='By midnight PST',
+                                   relative_minutes=None, scheduled_at='2026-10-25T00:00:00-08:00'), target, [])
+        self.assertTrue(analysis.deadline)
+        notice = ai_message('thsottiaux', target, analysis, 'Asia/Seoul')
+        self.assertIn('예정 시간 : 2026-10-25 17:00 KST 이전 (기한', notice)
+        for phrase in ['before 10am PT', 'until midnight PST', 'till noon UTC', 'no later than 10am PT']:
+            with self.subTest(phrase=phrase):
+                self.assertTrue(Analysis(result(time_expression=phrase), None).deadline)
+
+    def test_approximate_tomorrow_resolves_in_source_timezone(self):
+        target = {'id': '5', 'text': 'Global reset tomorrow around 4pm PST', 'created_at': '2026-12-01T06:13:00+00:00'}
+        phrase = 'tomorrow around 4pm PST'
+        analysis = validate(result(target, time_kind='explicit', time_expression=phrase, relative_minutes=None, scheduled_at='2026-12-01T16:00:00-08:00'), target, [])
+        self.assertTrue(analysis.approximate)
+        self.assertIn('2026-12-02 09:00 KST 경', ai_message('test', target, analysis, 'Asia/Seoul'))
+        with self.assertRaises(AIError):  # Resolving 'tomorrow' from the Korean date is a day late.
+            validate(result(target, time_kind='explicit', time_expression=phrase, relative_minutes=None, scheduled_at='2026-12-02T16:00:00-08:00'), target, [])
+
+    def test_exact_time_notification_keeps_existing_format(self):
+        target = post('Codex reset tomorrow at 10am PT')
+        analysis = validate(result(target, time_kind='explicit', time_expression='tomorrow at 10am PT',
+                                   relative_minutes=None, scheduled_at='2026-10-19T10:00:00-07:00'), target, [])
+        self.assertFalse(analysis.deadline)
+        notice = ai_message('thsottiaux', target, analysis, 'Asia/Seoul')
+        self.assertIn('예정 시간 : 2026-10-20 02:00 KST\n', notice)
+        self.assertNotIn('이전 (기한', notice)
+
+    def test_deadline_disables_schedule_and_reminders(self):
+        target = dict(post('Codex reset By midnight PST'), created_at='2026-10-25T03:40:04+00:00')
+        analysis = validate(result(target, time_kind='explicit', time_expression='By midnight PST',
+                                   relative_minutes=None, scheduled_at='2026-10-25T00:00:00-08:00'), target, [])
+        store, notifier = Store(':memory:'), Mock()
+        try:
+            # Converting an existing exact-time schedule must also disable its reminder.
+            store.update_schedule('thsottiaux', 'codex', target, Analysis(result(), analysis.when), observed_ts=1)
+            store.update_schedule('thsottiaux', 'codex', target, analysis, observed_ts=2)
+            self.assertEqual(store.db.execute('SELECT when_ts,active FROM schedules').fetchone(), (None, 0))
+            self.assertEqual(send_reminders(store, notifier, 'Asia/Seoul', [10, 0], analysis.when), 0)
+            notifier.send.assert_not_called()
+        finally:
+            store.db.close()
 
     def test_evidence_invention_is_rejected(self):
         for evidence in [[{'post_id': '999', 'quote': 'reset'}], [{'post_id': '123', 'quote': 'at 10am PT'}], []]:
@@ -180,6 +224,39 @@ class AITests(unittest.TestCase):
             self.assertEqual(len(store.watched('test', datetime(2026, 10, 19, 6, tzinfo=timezone.utc))), 1)
             self.assertEqual(store.watched('test', datetime(2026, 10, 19, 8, tzinfo=timezone.utc)), [])
             store.db.close()
+
+
+    def test_opencode_benefit_news_is_a_one_off_notice(self):
+        from bot import needs_follow_up, parse_accounts
+        self.assertEqual(parse_accounts('opencode:opencode'), [('opencode', 'opencode')])
+        target = post('2x the kimi k3 usage on opencode go for 1 week')
+        analysis = validate(result(target, status='benefit', time_kind='unknown', time_expression='', time_source_post_id=None,
+                                   relative_minutes=None, interpretation='1주일간 Kimi K3 사용 한도 2배 혜택입니다.'), target, [])
+        self.assertIn('OpenCode 한도 소식 · 한도 상향·무료 혜택', ai_message('opencode', target, analysis, 'Asia/Seoul', 'opencode'))
+        self.assertFalse(needs_follow_up(analysis))
+
+    @patch('ai_interpreter.cli_command', return_value=['codex.exe'])
+    @patch('ai_interpreter.subprocess.run')
+    def test_codex_usage_limit_falls_back_to_claude_then_codex_again(self, run, command):
+        limited = Mock(returncode=1, stdout='', stderr="ERROR: You've hit your usage limit.")
+        claude = Mock(returncode=0, stdout=json.dumps({'structured_output': result()}), stderr='')
+        run.side_effect = [limited, claude]
+        self.assertTrue(CodexAnalyzer().analyze(post(), []).relevant)
+        args = run.call_args.args[0]
+        self.assertIn('--json-schema', args)
+        self.assertEqual(args[args.index('--tools') + 1], '')
+        self.assertNotIn('--model', args)
+        run.side_effect = [limited, claude]
+        CodexAnalyzer(claude_model='sonnet').analyze(post(), [])
+        self.assertEqual(run.call_args.args[0][-2:], ['--model', 'sonnet'])
+        run.side_effect = [Mock(returncode=0, stdout=json.dumps(result()), stderr='')]
+        CodexAnalyzer().analyze(post(), [])
+        self.assertIn('--output-schema', run.call_args.args[0])  # Codex first again.
+        run.side_effect = [limited, Mock(returncode=1, stdout='', stderr='SECRET')]
+        with self.assertRaises(AIError) as caught:
+            CodexAnalyzer().analyze(post(), [])
+        self.assertIn('Claude', str(caught.exception))
+        self.assertNotIn('SECRET', str(caught.exception))
 
 
 if __name__ == '__main__':

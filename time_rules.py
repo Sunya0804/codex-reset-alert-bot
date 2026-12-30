@@ -38,10 +38,12 @@ def explicit_time(phrase, created):
         if len(iso) != 1:
             return None
         return datetime.fromisoformat(iso[0].upper().replace("Z", "+00:00"))
-    clocks = list(re.finditer(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(utc|gmt|pst|pdt|pt|est|edt|et|kst|jst|cet|cest|bst)\b", text))
+    clocks = list(re.finditer(r"\b(?:(\d{1,2})(?::(\d{2}))?\s*(am|pm)?|(midnight|noon))\s*(utc|gmt|pst|pdt|pt|est|edt|et|kst|jst|cet|cest|bst)\b", text))
     if len(clocks) != 1:
         return None
     clock = clocks[0]
+    word = clock[4]
+    clock = (clock[0], clock[1] or ("12" if word == "noon" else "0"), clock[2], clock[3], clock[5])
     hour, minute = int(clock[1]), int(clock[2] or 0)
     if minute > 59 or hour > 23 or (clock[3] and not 1 <= hour <= 12):
         return None
@@ -53,14 +55,17 @@ def explicit_time(phrase, created):
     base = created.astimezone(zone)
     dates = re.findall(r"\b(\d{4})-(\d{2})-(\d{2})\b", text)
     relative_dates = re.findall(r"\b(today|tomorrow)\b", text)
-    if len(dates) + len(relative_dates) != 1:
-        return None
+    if len(dates) + len(relative_dates) > 1 or (word == "midnight" and (dates or relative_dates)):
+        return None  # 'midnight tomorrow' may mean the start or the end of that day
     if dates:
         year, month, day = map(int, dates[0])
         base = base.replace(year=year, month=month, day=day)
-    elif relative_dates[0] == "tomorrow":
+    elif relative_dates and relative_dates[0] == "tomorrow":
         base += timedelta(days=1)
     result = base.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    if not dates and not relative_dates and result <= base:
+        # Undated clock ('by midnight PST'): the next such time after the source was posted.
+        result = (base + timedelta(days=1)).replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
     if isinstance(zone, ZoneInfo):
         if result.utcoffset() != result.replace(fold=1).utcoffset() or result.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != result.replace(tzinfo=None):
             return None

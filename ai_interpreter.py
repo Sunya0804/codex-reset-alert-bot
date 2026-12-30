@@ -18,6 +18,9 @@ CACHE_VERSION = "codex-analysis-v5"
 PRODUCTS = {
     "codex": ("코덱스", "OpenAI Codex / ChatGPT usage limits"),
     "claude": ("Claude", "Anthropic Claude / Claude Code usage limits (5-hour and weekly)"),
+    # OpenCode has no announced global resets, so its limit boosts and free models are the news.
+    "opencode": ("OpenCode", "OpenCode Go / Zen usage limits. ALSO RELEVANT (status=benefit): usage-limit "
+                             "increases or multipliers, models made free, or usage that does not count against limits"),
 }
 
 
@@ -37,6 +40,15 @@ class Analysis:
     @property
     def relevant(self):
         return self.data["relevant"]
+
+    @property
+    def approximate(self):
+        return bool(re.search(r"\b(?:around|about|approximately|roughly)\b|~|-ish\b", self.data.get("time_expression", ""), re.I))
+
+    @property
+    def deadline(self):
+        # A deadline is an upper bound; the reset may land well before it.
+        return bool(re.search(r"\b(?:by|before|until|till|no later than)\b", self.data.get("time_expression", ""), re.I))
 
 
 def validate(raw: dict, target: dict, context: list[dict]) -> Analysis:
@@ -141,10 +153,35 @@ def child_environment() -> dict:
     return env
 
 
+LIMIT = re.compile(r"usage limit|rate limit|quota", re.I)
+
+
+def claude_json(prompt: str, timeout: int, model: str = "") -> dict:
+    """Fallback analysis through the Claude Code CLI's saved login, with no tools, settings or MCP."""
+    command = shutil.which("claude.exe") or shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
+    with tempfile.TemporaryDirectory(prefix="claude-reset-analysis-") as work:
+        args = [command, "-p", "--output-format", "json", "--json-schema", (ROOT / "ai_schema.json").read_text(encoding="utf-8"),
+                "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
+                "--system-prompt-file", str(ROOT / "ai_instructions.txt")] + (["--model", model] if model else [])
+        try:
+            completed = subprocess.run(args, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True, cwd=work, env=child_environment(), timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        except subprocess.TimeoutExpired:
+            raise AIError("Codex 한도 소진, Claude 대체 해석 제한 시간 초과. 해당 글은 보관하고 재시도합니다.") from None
+        except OSError:
+            raise AIError("Codex 한도 소진, Claude CLI 실행 실패. claude 설치와 로그인을 확인하세요.") from None
+    if completed.returncode:
+        raise AIError(f"Codex 한도 소진, Claude 대체 해석도 실패 (종료 코드 {completed.returncode}). claude 로그인과 이용 한도를 확인하세요.")
+    try:
+        return json.loads(completed.stdout)["structured_output"]
+    except (ValueError, TypeError, KeyError):
+        raise AIError("Claude가 유효한 JSON 해석을 반환하지 않았습니다.") from None
+
+
 class CodexAnalyzer:
-    def __init__(self, command="", model="", timeout=120):
+    def __init__(self, command="", model="", timeout=120, claude_model=""):
         self.command = cli_command(command)
         self.model = model
+        self.claude_model = claude_model
         self.timeout = timeout
         if not 10 <= timeout <= 600:
             raise ValueError("CODEX_TIMEOUT_SECONDS는 10~600이어야 합니다.")
@@ -178,6 +215,9 @@ class CodexAnalyzer:
                 raise AIError("Codex 해석 제한 시간 초과. 해당 글은 보관하고 재시도합니다.") from None
             except OSError:
                 raise AIError("Codex 실행 실패. CLI 경로와 ChatGPT 로그인을 확인하세요.") from None
+            if completed.returncode and LIMIT.search(completed.stderr or ""):
+                # Codex is tried first on every post, so it takes over again once its quota returns.
+                return validate(claude_json(prompt, self.timeout, self.claude_model), target, context)
             if completed.returncode:
                 # Raw stderr may contain account identifiers or credentials; never forward it.
                 raise AIError(f"Codex 해석 실패 (종료 코드 {completed.returncode}). codex login status와 이용 한도를 확인하세요.")

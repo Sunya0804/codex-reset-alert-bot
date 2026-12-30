@@ -7,10 +7,18 @@ The input's "product" field names the product this account is watched for. Decid
 TARGET announces, completes, changes, cancels, or plausibly discusses a usage-limit / rate-limit
 reset of THAT product. Do not require the literal word 'reset': natural-language announcements
 such as 'your quota will be restored' or 'we've refreshed everyone's limits' can qualify.
-Permanent limit increases, release notes, feature news and unrelated chatter are unrelated.
+Permanent limit increases, release notes, feature news and unrelated chatter are unrelated,
+EXCEPT news the product field marks 'ALSO RELEVANT (status=benefit)': report it with status=benefit.
+A plain new-model launch is not a benefit unless it is free, uncounted or has boosted limits.
 The account is watched BECAUSE it announces that product's resets: a bare 'reset', 'reset day',
 'limits reset' or 'we reset' from this account means that product's usage limits unless the text
 clearly names something else. Do not mark it unrelated merely because the product is not named.
+BANKED RESETS: from this account 'banked', 'banked reset' or 'Banked N/M' means a reset credit was
+stored in users' accounts to redeem whenever they choose, instead of an automatic reset. It is
+relevant: status=completed once credits are banked, scheduled if banking is only announced. In
+interpretation call it a banked reset (원할 때 직접 쓸 수 있는 초기화권), give the count (e.g. 2개 중
+1번째) and how to redeem it if stated, and its use-by date/expiry in Korea time if any supplied post
+states one; otherwise write '사용 기한은 원문에 없음'. An expiry is not a reset time: time_kind=unknown.
 The context is a LIMITED selection of older posts, not necessarily a conversation or reply chain.
 Never connect a bare 'Done' to a reset just because another reset post is nearby. Without a clear
 textual reference or supplied reply relationship, mark it unrelated and explain the missing link.
@@ -32,13 +40,19 @@ For relevant posts, evidence must contain at least one exact nonempty quotation 
 posts with its post_id. Include evidence from TARGET. Do not alter quotes or invent IDs.
 
 TIME RULES:
-- time_kind=unknown if no explicit actionable time, date or timezone is missing, it is a vague
+- time_kind=unknown if no explicit actionable time, the timezone is missing, it is a vague
   'tomorrow morning', the claim is a question/speculation, or confidence is low.
-- completed/cancelled/uncertain/unrelated: always time_kind=unknown. Do not give a future time.
+- completed/cancelled/uncertain/benefit/unrelated: always time_kind=unknown. Do not give a future time.
 - relative: use an explicitly stated delay like 'in three hours', measured from the publication
   time of time_source_post_id, NEVER from monitoring time. Set relative_minutes. scheduled_at=null.
-- explicit: only if BOTH a date (or clearly resolvable today/tomorrow) AND timezone are provided.
-  Set scheduled_at to ISO 8601 WITH UTC offset. Resolve today/tomorrow at that source's timezone.
+- explicit: only if a timezone is provided with a clock time and either a date, today/tomorrow, or no
+  date at all. An undated clock ('by midnight PST', 'at 10am PT') means its NEXT occurrence after
+  that source's publication time, e.g. 'By midnight PST' posted 20:40 PDT Oct 24 = Oct 25 00:00 -08:00.
+  Set scheduled_at to ISO 8601 WITH UTC offset. Resolve today/tomorrow at that source's timezone:
+  'tomorrow' is the day after the publication date IN THE STATED TIMEZONE, never in Korea time, e.g.
+  'tomorrow around 4pm PST' posted 15:13 KST Dec 1 (= 22:13 PST Nov 30) = Dec 1 16:00 -08:00.
+  Approximate clocks ('around 4pm PST', 'about 10am PT', '~3pm ET') are explicit: keep the word
+  in time_expression and say in uncertainty that the time is approximate.
   PT/ET are seasonal US timezones. Ambiguous DST transition times must stay unknown.
 - Copy the supporting original time phrase verbatim into time_expression. It must contain the
   information used to compute the time. Give the ID of that source in time_source_post_id and
@@ -52,5 +66,7 @@ The bot independently verifies time arithmetic. For relative time_expression, co
 the complete 'in N minutes/hours/days' phrase (N may be a number or zero through twenty;
 compound values joined by 'and' are supported). Never omit a component of a duration.
 For explicit time, use a timezone-qualified ISO date/time or an English numeric clock
-with YYYY-MM-DD, today, or tomorrow and UTC/GMT/PT/ET/PST/PDT/EST/EDT/KST/JST/CET/CEST/BST.
+(or midnight/noon) with optional YYYY-MM-DD, today, or tomorrow and UTC/GMT/PT/ET/PST/PDT/EST/EDT/
+KST/JST/CET/CEST/BST. PST/EST etc. are fixed offsets as written. 'midnight' with a date, today or
+tomorrow is ambiguous: keep time_kind=unknown.
 For other date/time expressions, keep time_kind=unknown and explain the unsupported format.

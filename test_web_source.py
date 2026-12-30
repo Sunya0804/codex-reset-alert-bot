@@ -1,8 +1,9 @@
 import unittest
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from unittest.mock import Mock, patch
 
-from web_source import WebClient, WebFetchError, parse_profile
+from web_source import WebClient, WebFetchError, parse_profile, render
 
 
 def article(post_id='2111492673890824348', author='thsottiaux', body='Day 13/ Le limit reset', stamp=True):
@@ -77,6 +78,110 @@ class WebTests(unittest.TestCase):
         self.assertEqual(full['text'], 'long text and the rest after show more')
         self.assertEqual([(r['text'], r['in_reply_to_id']) for r in replies], [('Lands tomorrow before 10am PST.', '2111492673890824348')])
         self.assertEqual(get.call_args.args[0], 'https://x.com/thsottiaux/status/2111492673890824348')
+
+    @patch('web_source.HTTP.get')
+    def test_thread_reads_reply_chains_from_conversation_list(self, get):
+        # Logged-out status page: no reply metadata, only the 'urt:conversation:<id>' list structure.
+        focal = '2111492673890824348'
+        li = lambda *posts: '<li><div>' + ''.join(posts) + '</div></li>'
+        page = (f'<div id="urt:conversation:{focal}:none:default:default"><ul>'
+                + li(article('2111492673890824000', body='earlier post this one answers'))
+                + li(article(body='Rest and reset'))
+                + li(article('2111492673890824400', body='By midnight PST'), article('2111492673890824401', body='Maybe sooner'))
+                + li(article('2111492673890824500', author='someone', body='when?'), article('2111492673890824501', body='soon'))
+                + '</ul></div>')
+        get.return_value = Mock(ok=True, url=f'https://x.com/thsottiaux/status/{focal}', text=page)
+        full, replies = WebClient('thsottiaux').thread(focal)
+        self.assertEqual(full['text'], 'Rest and reset')
+        self.assertEqual([(r['text'], r['in_reply_to_id']) for r in replies],
+                         [('By midnight PST', focal), ('Maybe sooner', '2111492673890824400')])
+
+    @patch('web_source.render')
+    @patch('web_source.HTTP.get')
+    def test_browser_drawn_post_page(self, get, render):
+        # The drawn page has a plain list, and a self-quote's unlabelled card link precedes the dated permalink.
+        focal, old = '2111492673890824348', '2111000000000000000'
+        li = lambda *posts: '<li><div>' + ''.join(posts) + '</div></li>'
+        main = article(body='Reset landed').replace('<a href="/thsottiaux/status', f'<a href="/thsottiaux/status/{old}"></a><a href="/thsottiaux/status')
+        get.return_value = Mock(ok=True, url=f'https://x.com/thsottiaux/status/{focal}', text='<noscript></noscript>')
+        render.return_value = ('<section><ul>' + li(article('2111492673890824000', body='earlier')) + li(main)
+                               + li(article('2111492673890824400', body='By midnight PST'))
+                               + li(article('2111492673890824500', author='someone', body='when?'), article('2111492673890824501', body='soon')) + '</ul></section>')
+        full, replies = WebClient('thsottiaux').thread(focal)
+        self.assertEqual(full['text'], 'Reset landed')
+        self.assertEqual([(r['text'], r['in_reply_to_id']) for r in replies], [('By midnight PST', focal)])
+
+    @patch('web_source.render')
+    @patch('web_source.HTTP.get')
+    def test_browser_is_used_only_for_the_empty_shell(self, get, render):
+        render.return_value = article()
+        shell = '<noscript>JavaScript is not available.</noscript>'
+        get.return_value = Mock(ok=True, url='https://x.com/thsottiaux', text=shell)
+        client = WebClient('thsottiaux')
+        client.fetch(datetime(2026, 1, 1, tzinfo=timezone.utc))
+        render.assert_called_once_with('/thsottiaux')
+        self.assertEqual(client.last_posts[0]['text'], 'Day 13/ Le limit reset')
+        # A still-empty rendered page stays an error, never 'no new posts'.
+        render.return_value = shell
+        with self.assertRaises(WebFetchError):
+            client.fetch(datetime(2026, 1, 1, tzinfo=timezone.utc))
+        # Normal pages, refusals and login redirects must not open a browser.
+        render.reset_mock()
+        get.return_value = Mock(ok=True, url='https://x.com/thsottiaux', text=article())
+        client.fetch(datetime(2026, 1, 1, tzinfo=timezone.utc))
+        for response in (Mock(ok=False, status_code=403, headers={}), Mock(ok=True, url='https://x.com/i/flow/login', text=shell)):
+            get.return_value = response
+            with self.assertRaises(WebFetchError):
+                client.fetch(datetime(2026, 1, 1, tzinfo=timezone.utc))
+        render.assert_not_called()
+
+    @unittest.skipUnless(find_spec('playwright'), 'browser reading is Windows only')
+    def test_stalled_page_is_reloaded_once(self):
+        from playwright.sync_api import TimeoutError as Stalled
+        with patch('playwright.sync_api.sync_playwright') as start:
+            browser = start.return_value.__enter__.return_value.chromium.launch.return_value
+            page = browser.new_context.return_value.expect_page.return_value.__enter__.return_value.value
+            page.url = 'https://x.com/thsottiaux'
+            page.content.return_value = article()
+            page.wait_for_selector.side_effect = [None]
+            self.assertEqual(render('/thsottiaux'), article())
+            page.reload.assert_not_called()
+            page.wait_for_selector.side_effect = [Stalled('x'), None]
+            self.assertEqual(render('/thsottiaux'), article())
+            page.reload.assert_called_once()
+            # Still the bare logo: a loading fault, not an access limit.
+            page.wait_for_selector.side_effect = [Stalled('x'), Stalled('x')]
+            page.inner_text.return_value = ' '
+            with self.assertRaises(WebFetchError) as caught:
+                render('/thsottiaux')
+            self.assertEqual(caught.exception.side, 'x')
+            self.assertEqual(browser.close.call_count, 3)
+            # A page that does say something is left for parse_profile to judge.
+            page.wait_for_selector.side_effect = [Stalled('x'), Stalled('x')]
+            page.inner_text.return_value = 'Log in'
+            self.assertEqual(render('/thsottiaux'), article())
+
+    def test_x_scripts_are_kept_and_reused(self):
+        import tempfile, time, web_source
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        url = 'https://abs.twimg.com/x-web/x-web/assets/startup-vendor-cdd3e24fcdfde.js'
+        self.assertTrue(web_source.ASSET.match(url))
+        self.assertFalse(web_source.ASSET.match('https://abs.twimg.com/responsive-web/client-web/main.js'))
+        with tempfile.TemporaryDirectory() as folder, patch('web_source.ASSETS', Path(folder)):
+            route = MagicMock()
+            route.request.url = url
+            route.fetch.return_value.ok = True
+            route.fetch.return_value.body.return_value = b'code'
+            web_source.serve_asset(route)  # first read downloads and keeps it
+            route.fulfill.assert_called_once_with(response=route.fetch.return_value)
+            route.reset_mock()
+            web_source.serve_asset(route)  # next read never touches the network
+            route.fetch.assert_not_called()
+            self.assertEqual(route.fulfill.call_args.kwargs['headers']['content-type'], 'application/javascript')
+            self.assertEqual((Path(folder) / 'startup-vendor-cdd3e24fcdfde.js').read_bytes(), b'code')
+            web_source.prune_assets(now=time.time() + 15 * 86400)
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_quote_post_keeps_outer_link_text_and_time(self):
         quoted = article('2111000000000000000', author='OpenAIDevs', body='quoted text').replace('1792254057000', '1792000000000')

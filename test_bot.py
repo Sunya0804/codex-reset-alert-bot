@@ -37,7 +37,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.parse('reset 2026-10-20T10:30:00Z').when.hour, 10)
 
     def test_unknown_does_not_invent_time(self):
-        for text in ['Le limit reset', 'reset tomorrow morning', 'reset at 10am', 'reset at 10am PT', 'reset 2026-02-30 at 10am UTC', 'reset today at 25:99 UTC']:
+        for text in ['Le limit reset', 'reset tomorrow morning', 'reset at 10am', 'reset at midnight tomorrow PT', 'reset 2026-02-30 at 10am UTC', 'reset today at 25:99 UTC']:
             with self.subTest(text=text):
                 self.assertTrue(self.parse(text).relevant)
                 self.assertIsNone(self.parse(text).when)
